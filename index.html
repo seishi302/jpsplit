@@ -1,0 +1,692 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>JpSplit 日本收據分帳神器</title>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- React & ReactDOM -->
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+    <!-- Babel for JSX -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <!-- html2canvas for image export -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+    <!-- Phosphor Icons (漂亮且現代的圖示庫) -->
+    <script src="https://unpkg.com/@phosphor-icons/web"></script>
+    <!-- Google Fonts: Noto Sans TC -->
+    <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700&display=swap" rel="stylesheet">
+
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['"Noto Sans TC"', 'sans-serif'],
+                    },
+                    colors: {
+                        brand: {
+                            50: '#f0fdf4',
+                            100: '#dcfce7',
+                            500: '#22c55e',
+                            600: '#16a34a',
+                            700: '#15803d',
+                            900: '#14532d',
+                        }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        body {
+            background-color: #f3f4f6; /* gray-100 */
+            -webkit-tap-highlight-color: transparent;
+            touch-action: pan-x pan-y; /* 改善手機端滾動體驗 */
+        }
+        /* 隱藏捲軸但保持可滾動 */
+        .no-scrollbar::-webkit-scrollbar {
+            display: none;
+        }
+        .no-scrollbar {
+            -ms-overflow-style: none;
+            scrollbar-width: none;
+        }
+        .shimmer {
+            animation: shimmer 2s infinite linear;
+            background: linear-gradient(to right, #f6f7f8 4%, #edeef1 25%, #f6f7f8 36%);
+            background-size: 1000px 100%;
+        }
+        @keyframes shimmer {
+            0% { background-position: -1000px 0; }
+            100% { background-position: 1000px 0; }
+        }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        // --- UI 組件：載入中動畫 ---
+        const LoadingScreen = ({ message }) => (
+            <div className="fixed inset-0 bg-white/90 backdrop-blur-sm z-50 flex flex-col items-center justify-center">
+                <div className="w-16 h-16 border-4 border-brand-100 border-t-brand-500 rounded-full animate-spin mb-4"></div>
+                <h3 className="text-xl font-bold text-gray-800 animate-pulse">{message}</h3>
+                <p className="text-gray-500 mt-2 text-sm text-center px-6">
+                    正在使用 AI 辨識日文收據並進行翻譯...<br/>這可能需要幾秒鐘的時間
+                </p>
+            </div>
+        );
+
+        // --- UI 組件：訊息提示框 ---
+        const Toast = ({ message, type, onClose }) => {
+            useEffect(() => {
+                const timer = setTimeout(onClose, 3000);
+                return () => clearTimeout(timer);
+            }, [onClose]);
+
+            const bgColor = type === 'error' ? 'bg-red-500' : 'bg-gray-800';
+            return (
+                <div className={`fixed top-4 left-1/2 transform -translate-x-1/2 ${bgColor} text-white px-4 py-2 rounded-full shadow-lg z-50 flex items-center gap-2 transition-all`}>
+                    {type === 'error' ? <i className="ph ph-warning-circle text-lg"></i> : <i className="ph ph-check-circle text-lg"></i>}
+                    <span className="text-sm font-medium">{message}</span>
+                </div>
+            );
+        };
+
+        // --- 主應用程式 ---
+        const App = () => {
+            // 狀態管理
+            const [items, setItems] = useState([]);
+            const [buyers, setBuyers] = useState(['共用', '聖志', '麗娟', '彥廷', '彥甫', '彥希', '素琴', '大姑', '小姑']);
+            const [newBuyerName, setNewBuyerName] = useState('');
+            const [isLoading, setIsLoading] = useState(false);
+            const [toast, setToast] = useState(null);
+            const [receiptImage, setReceiptImage] = useState(null);
+            
+            // 新增：收據 metadata (店家、日期、時間)
+            const [receiptMeta, setReceiptMeta] = useState({ storeName: '', date: '', time: '' });
+            
+            // 手動新增項目的狀態
+            const [isAdding, setIsAdding] = useState(false);
+            const [manualName, setManualName] = useState('');
+            const [manualPrice, setManualPrice] = useState('');
+            
+            // 用於截圖的參考
+            const exportRef = useRef(null);
+
+            // 顯示提示
+            const showToast = (message, type = 'success') => {
+                setToast({ message, type });
+            };
+
+            const handleImageUpload = async (event) => {
+                const file = event.target.files[0];
+                if (!file) return;
+
+                // 預覽圖片
+                const reader = new FileReader();
+                reader.onloadend = () => {
+                    setReceiptImage(reader.result);
+                };
+                reader.readAsDataURL(file);
+
+                setIsLoading(true);
+                try {
+                    // 將圖片轉為 Base64 (去除前綴)
+                    const base64Data = await new Promise((resolve) => {
+                        const r = new FileReader();
+                        r.onload = () => resolve(r.result.split(',')[1]);
+                        r.readAsDataURL(file);
+                    });
+
+                    // 呼叫 Gemini API
+                    const apiKey = ""; // Canvas 運行時自動注入
+                    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
+                    
+                    const payload = {
+                        contents: [
+                            {
+                                role: "user",
+                                parts: [
+                                    { text: "這是一張日本商店的收據。請幫我找出：\n1. 店家名稱 (storeName)\n2. 購買日期 (date, 格式 YYYY-MM-DD)\n3. 購買時間 (time, 格式 HH:MM)\n4. 所有購買的「商品項目」以及「割引/折扣」。\n請忽略店名、地址、電話、稅金(外税/内税)、找零、總計等非實體商品的資訊(做為項目時)。\n針對每一個商品項目，請提供：\n- originalName: 日文原始名稱 (若是折扣請填寫折扣名稱)\n- translatedName: 繁體中文翻譯\n- price: 該商品的小計金額(純數字，不用貨幣符號。若是折扣請務必標示為「負數」，例如 -50)" },
+                                    {
+                                        inlineData: {
+                                            mimeType: file.type,
+                                            data: base64Data
+                                        }
+                                    }
+                                ]
+                            }
+                        ],
+                        generationConfig: {
+                            responseMimeType: "application/json",
+                            responseSchema: {
+                                type: "OBJECT",
+                                properties: {
+                                    storeName: { type: "STRING" },
+                                    date: { type: "STRING" },
+                                    time: { type: "STRING" },
+                                    items: {
+                                        type: "ARRAY",
+                                        items: {
+                                            type: "OBJECT",
+                                            properties: {
+                                                originalName: { type: "STRING" },
+                                                translatedName: { type: "STRING" },
+                                                price: { type: "NUMBER" }
+                                            },
+                                            required: ["originalName", "translatedName", "price"]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    };
+
+                    const response = await fetch(apiUrl, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+
+                    if (!response.ok) throw new Error("API 請求失敗");
+
+                    const result = await response.json();
+                    
+                    if (result.candidates && result.candidates.length > 0) {
+                        const jsonText = result.candidates[0].content.parts[0].text;
+                        const parsedData = JSON.parse(jsonText);
+                        
+                        setReceiptMeta({
+                            storeName: parsedData.storeName || '未知商店',
+                            date: parsedData.date || '',
+                            time: parsedData.time || ''
+                        });
+                        
+                        // 為每個項目加上唯一 ID 和預設份數分配 (分配1份給共用)
+                        const itemsWithState = (parsedData.items || []).map((item, index) => ({
+                            ...item,
+                            id: `item-${Date.now()}-${index}`,
+                            allocations: { '共用': 1 } // 預設分配給共用1份
+                        }));
+                        
+                        setItems(itemsWithState);
+                        showToast("辨識成功！請確認商品並分配份數。");
+                    } else {
+                        throw new Error("無法解析回傳內容");
+                    }
+
+                } catch (error) {
+                    console.error(error);
+                    showToast("辨識失敗，請換一張圖片再試一次", "error");
+                } finally {
+                    setIsLoading(false);
+                    // 清除 input 以便可以重複上傳相同檔案
+                    event.target.value = null; 
+                }
+            };
+
+            const handleAllocationChange = (itemId, buyer, delta) => {
+                setItems(items.map(item => {
+                    if (item.id === itemId) {
+                        const currentAlloc = item.allocations[buyer] || 0;
+                        const newAlloc = Math.max(0, currentAlloc + delta); // 不允許負數份數
+                        return { 
+                            ...item, 
+                            allocations: { ...item.allocations, [buyer]: newAlloc } 
+                        };
+                    }
+                    return item;
+                }));
+            };
+
+            const handleDeleteItem = (itemId) => {
+                setItems(items.filter(item => item.id !== itemId));
+            };
+
+            const handleAddManualItem = () => {
+                if (!manualName.trim() || !manualPrice) {
+                    showToast("請輸入名稱和金額", "error");
+                    return;
+                }
+                const newItem = {
+                    id: `item-manual-${Date.now()}`,
+                    originalName: '手動輸入',
+                    translatedName: manualName.trim(),
+                    price: Number(manualPrice),
+                    allocations: { '共用': 1 }
+                };
+                setItems([...items, newItem]);
+                setManualName('');
+                setManualPrice('');
+                setIsAdding(false);
+                showToast("已手動新增一筆");
+            };
+
+            const handleAddBuyer = (e) => {
+                if (e.key === 'Enter' || e.type === 'click') {
+                    const name = newBuyerName.trim();
+                    if (name && !buyers.includes(name)) {
+                        setBuyers([...buyers, name]);
+                        setNewBuyerName('');
+                    }
+                }
+            };
+
+            const handleExportImage = async () => {
+                if (!exportRef.current || items.length === 0) {
+                    showToast("沒有資料可以匯出！", "error");
+                    return;
+                }
+                
+                showToast("正在產生圖片...");
+                
+                try {
+                    // 使用 html2canvas 截圖
+                    const canvas = await html2canvas(exportRef.current, {
+                        scale: 2, // 提高解析度
+                        backgroundColor: '#ffffff',
+                        logging: false,
+                        useCORS: true
+                    });
+                    
+                    // 觸發下載
+                    const image = canvas.toDataURL("image/png");
+                    const link = document.createElement('a');
+                    link.href = image;
+                    link.download = `JpSplit-收據分帳-${new Date().toISOString().slice(0,10)}.png`;
+                    document.body.appendChild(link);
+                    link.click();
+                    document.body.removeChild(link);
+                    
+                    showToast("匯出成功！已儲存至手機。");
+                } catch (error) {
+                    console.error(error);
+                    showToast("產生圖片失敗", "error");
+                }
+            };
+
+            // 計算分帳總和 (支援多份數比例分配)
+            const summary = items.reduce((acc, item) => {
+                const totalPortions = Object.values(item.allocations).reduce((sum, count) => sum + count, 0);
+                
+                if (totalPortions > 0) {
+                    const portionPrice = item.price / totalPortions;
+                    Object.entries(item.allocations).forEach(([buyer, count]) => {
+                        if (count > 0) {
+                            acc[buyer] = (acc[buyer] || 0) + (portionPrice * count);
+                        }
+                    });
+                } else {
+                    // 若無人認領，先放在「未分配」
+                    acc['未分配'] = (acc['未分配'] || 0) + item.price;
+                }
+                
+                acc.total = (acc.total || 0) + item.price;
+                return acc;
+            }, {});
+
+            return (
+                <div className="min-h-screen bg-gray-100 pb-24">
+                    {isLoading && <LoadingScreen message="AI 處理中" />}
+                    {toast && <Toast message={toast.message} type={toast.type} onClose={() => setToast(null)} />}
+
+                    {/* App Header */}
+                    <header className="bg-brand-600 text-white p-4 sticky top-0 z-10 shadow-md">
+                        <div className="flex justify-between items-center max-w-lg mx-auto">
+                            <h1 className="text-xl font-bold flex items-center gap-2">
+                                <i className="ph-fill ph-receipt"></i>
+                                JpSplit 分帳神器
+                            </h1>
+                            {/* 隱藏的檔案上傳按鈕 */}
+                            <label className="bg-white/20 hover:bg-white/30 text-white px-3 py-1.5 rounded-full text-sm font-medium transition cursor-pointer flex items-center gap-1">
+                                <i className="ph ph-camera"></i>
+                                拍攝收據
+                                <input 
+                                    type="file" 
+                                    accept="image/*" 
+                                    capture="environment" 
+                                    className="hidden" 
+                                    onChange={handleImageUpload}
+                                />
+                            </label>
+                        </div>
+                    </header>
+
+                    <main className="p-4 max-w-lg mx-auto space-y-6">
+                        
+                        {/* 尚未上傳圖片時的提示畫面 */}
+                        {items.length === 0 && !isLoading && (
+                            <div className="flex flex-col items-center justify-center mt-12 text-center space-y-6">
+                                <div className="w-48 h-48 bg-gray-200 rounded-full flex items-center justify-center mb-4 text-gray-400">
+                                     <i className="ph ph-receipt text-6xl"></i>
+                                </div>
+                                <h2 className="text-2xl font-bold text-gray-700">準備好要分帳了嗎？</h2>
+                                <p className="text-gray-500">點擊上方按鈕拍攝日本收據，<br/>AI 會自動幫您翻譯商品並提取價格！</p>
+                                
+                                <label className="bg-brand-500 hover:bg-brand-600 text-white px-8 py-4 rounded-full font-bold text-lg shadow-lg shadow-brand-500/30 transition cursor-pointer flex items-center gap-2 transform active:scale-95">
+                                    <i className="ph ph-scan text-2xl"></i>
+                                    立即掃描收據
+                                    <input 
+                                        type="file" 
+                                        accept="image/*" 
+                                        capture="environment" 
+                                        className="hidden" 
+                                        onChange={handleImageUpload}
+                                    />
+                                </label>
+                            </div>
+                        )}
+
+                        {}
+                        {items.length > 0 && (
+                            <>
+                                {/* 商店與日期資訊 */}
+                                <div className="bg-white rounded-2xl p-4 shadow-sm border border-gray-100 mb-4">
+                                    <h3 className="text-sm font-bold text-gray-500 mb-3 uppercase tracking-wider flex items-center gap-1">
+                                        <i className="ph-fill ph-storefront"></i>
+                                        收據資訊
+                                    </h3>
+                                    <div className="grid grid-cols-2 gap-3">
+                                        <div className="col-span-2">
+                                            <label className="text-xs text-gray-400 font-medium ml-1">店家名稱</label>
+                                            <input 
+                                                type="text" 
+                                                value={receiptMeta.storeName}
+                                                onChange={(e) => setReceiptMeta({...receiptMeta, storeName: e.target.value})}
+                                                className="w-full bg-gray-50 border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500 mt-1"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="text-xs text-gray-400 font-medium ml-1">購買日期</label>
+                                            <input 
+                                                type="text" 
+                                                value={receiptMeta.date}
+                                                onChange={(e) => setReceiptMeta({...receiptMeta, date: e.target.value})}
+                                                placeholder="YYYY-MM-DD"
+                                                className="w-full bg-gray-50 border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500 mt-1"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="text-xs text-gray-400 font-medium ml-1">購買時間</label>
+                                            <input 
+                                                type="text" 
+                                                value={receiptMeta.time}
+                                                onChange={(e) => setReceiptMeta({...receiptMeta, time: e.target.value})}
+                                                placeholder="HH:MM"
+                                                className="w-full bg-gray-50 border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500 mt-1"
+                                            />
+                                        </div>
+                                    </div>
+                                </div>
+
+                                {/* 新增購買者設定 */}
+                                <div className="bg-white rounded-2xl p-4 shadow-sm border border-gray-100">
+                                    <h3 className="text-sm font-bold text-gray-500 mb-3 uppercase tracking-wider flex items-center gap-1">
+                                        <i className="ph-fill ph-users"></i>
+                                        設定購買者
+                                    </h3>
+                                    <div className="flex flex-wrap gap-2 mb-3">
+                                        {buyers.map(buyer => (
+                                            <span key={buyer} className="bg-brand-50 text-brand-700 border border-brand-200 px-3 py-1 rounded-full text-sm font-medium">
+                                                {buyer}
+                                            </span>
+                                        ))}
+                                    </div>
+                                    <div className="flex gap-2">
+                                        <input 
+                                            type="text" 
+                                            value={newBuyerName}
+                                            onChange={(e) => setNewBuyerName(e.target.value)}
+                                            onKeyPress={handleAddBuyer}
+                                            placeholder="新增人員 (例: 媽媽)" 
+                                            className="flex-1 bg-gray-50 border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500"
+                                        />
+                                        <button 
+                                            onClick={handleAddBuyer}
+                                            className="bg-gray-800 text-white px-4 py-2 rounded-xl text-sm font-medium active:scale-95 transition"
+                                        >
+                                            新增
+                                        </button>
+                                    </div>
+                                </div>
+
+                                {/* 商品列表 (互動編輯區) */}
+                                <div className="space-y-3">
+                                    <h3 className="text-sm font-bold text-gray-500 mb-2 uppercase tracking-wider flex items-center gap-1">
+                                        <i className="ph-fill ph-list-dashes"></i>
+                                        商品明細 ({items.length})
+                                    </h3>
+                                    {items.map((item) => (
+                                        <div key={item.id} className="bg-white p-4 rounded-2xl shadow-sm border border-gray-100 flex flex-col gap-3 relative">
+                                            <button 
+                                                onClick={() => handleDeleteItem(item.id)}
+                                                className="absolute top-3 right-3 text-gray-300 hover:text-red-500 transition p-1"
+                                                title="刪除項目"
+                                            >
+                                                <i className="ph-bold ph-x"></i>
+                                            </button>
+                                            <div className="flex justify-between items-start gap-2 pr-6">
+                                                <div className="flex-1">
+                                                    <div className="text-lg font-bold text-gray-800 leading-tight">
+                                                        {item.translatedName}
+                                                    </div>
+                                                    <div className="text-xs text-gray-400 mt-1 break-all font-mono">
+                                                        {item.originalName}
+                                                    </div>
+                                                </div>
+                                                <div className={`text-xl font-bold whitespace-nowrap ${item.price < 0 ? 'text-red-500' : 'text-gray-900'}`}>
+                                                    {item.price < 0 ? '- ' : ''}¥ {Math.abs(item.price).toLocaleString()}
+                                                </div>
+                                            </div>
+                                            
+                                            <div className="pt-2 border-t border-gray-50 flex items-center justify-between">
+                                                <span className="text-xs text-gray-500 font-medium shrink-0">份數分配：</span>
+                                                <div className="flex-1 ml-2 py-1">
+                                                    <div className="flex flex-wrap gap-2">
+                                                        {buyers.map(b => {
+                                                            const count = item.allocations[b] || 0;
+                                                            const isSelected = count > 0;
+                                                            return (
+                                                                <div key={b} className={`flex items-center rounded-full border transition-colors ${isSelected ? 'border-brand-500 bg-brand-50' : 'border-gray-200 bg-gray-50'}`}>
+                                                                    <button 
+                                                                        onClick={() => handleAllocationChange(item.id, b, -1)}
+                                                                        className={`px-2 py-1.5 text-xs ${isSelected ? 'text-brand-600' : 'text-gray-400'}`}
+                                                                        disabled={count <= 0}
+                                                                    >
+                                                                        <i className="ph-bold ph-minus"></i>
+                                                                    </button>
+                                                                    <span className={`text-xs font-bold px-1 select-none ${isSelected ? 'text-brand-700' : 'text-gray-500'}`}>
+                                                                        {b} {count > 0 && <span className="ml-1 bg-brand-500 text-white rounded-full px-1.5 py-0.5 text-[10px] leading-none inline-block">{count}</span>}
+                                                                    </span>
+                                                                    <button 
+                                                                        onClick={() => handleAllocationChange(item.id, b, 1)}
+                                                                        className={`px-2 py-1.5 text-xs ${isSelected ? 'text-brand-600 hover:text-brand-800' : 'text-gray-400 hover:text-gray-600'}`}
+                                                                    >
+                                                                        <i className="ph-bold ph-plus"></i>
+                                                                    </button>
+                                                                </div>
+                                                            );
+                                                        })}
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    ))}
+
+                                    {/* 手動新增區塊 */}
+                                    {!isAdding ? (
+                                        <button 
+                                            onClick={() => setIsAdding(true)}
+                                            className="w-full py-3 mt-2 border-2 border-dashed border-gray-300 text-gray-500 rounded-2xl font-medium hover:bg-gray-50 transition flex justify-center items-center gap-2"
+                                        >
+                                            <i className="ph-bold ph-plus"></i>
+                                            手動新增項目或折扣 (負數)
+                                        </button>
+                                    ) : (
+                                        <div className="bg-brand-50 p-4 rounded-2xl border border-brand-100 flex flex-col gap-3 shadow-inner mt-2">
+                                            <h4 className="text-sm font-bold text-brand-700 flex items-center gap-1">
+                                                <i className="ph-bold ph-pencil-simple"></i>
+                                                手動新增
+                                            </h4>
+                                            <input 
+                                                type="text" 
+                                                value={manualName}
+                                                onChange={(e) => setManualName(e.target.value)}
+                                                placeholder="項目名稱 (例如：百元折價券)" 
+                                                className="w-full bg-white border border-brand-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500"
+                                            />
+                                            <input 
+                                                type="number" 
+                                                value={manualPrice}
+                                                onChange={(e) => setManualPrice(e.target.value)}
+                                                placeholder="金額 (折扣請加上負號，如 -100)" 
+                                                className="w-full bg-white border border-brand-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500"
+                                            />
+                                            <div className="flex gap-2 justify-end mt-1">
+                                                <button 
+                                                    onClick={() => setIsAdding(false)}
+                                                    className="px-4 py-2 text-sm font-medium text-gray-500 hover:text-gray-700"
+                                                >
+                                                    取消
+                                                </button>
+                                                <button 
+                                                    onClick={handleAddManualItem}
+                                                    className="bg-brand-500 text-white px-4 py-2 rounded-xl text-sm font-medium active:scale-95 transition shadow-md shadow-brand-500/30"
+                                                >
+                                                    確定新增
+                                                </button>
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
+                            </>
+                        )}
+                    </main>
+
+                    {}
+                    {items.length > 0 && (
+                        <div className="overflow-hidden h-0 w-0 absolute top-[-9999px]">
+                            <div ref={exportRef} className="w-[800px] bg-[#f8f9fa] p-8 font-sans text-gray-800">
+                                {/* 漂亮的收據頂部設計 */}
+                                <div className="bg-white rounded-3xl p-8 shadow-xl border border-gray-100 mb-8 relative overflow-hidden">
+                                    <div className="absolute top-0 left-0 w-full h-4 bg-brand-500"></div>
+                                    <div className="flex justify-between items-end border-b-2 border-dashed border-gray-200 pb-6 mb-6">
+                                        <div>
+                                            <h2 className="text-3xl font-black text-brand-600 tracking-tight flex items-center gap-2">
+                                                <i className="ph-fill ph-receipt text-4xl"></i>
+                                                JpSplit 分帳清單
+                                            </h2>
+                                            <p className="text-gray-800 font-bold mt-3 text-xl">{receiptMeta.storeName || '日本商店'}</p>
+                                            <p className="text-gray-500 mt-1 text-md">
+                                                {receiptMeta.date || new Date().toLocaleDateString()} {receiptMeta.time}
+                                            </p>
+                                        </div>
+                                        <div className="text-right">
+                                            <p className="text-sm text-gray-500 font-medium mb-1">總計總額</p>
+                                            <p className="text-4xl font-black text-gray-900">¥ {Math.round(summary.total || 0).toLocaleString()}</p>
+                                        </div>
+                                    </div>
+
+                                    {/* 分帳總結 */}
+                                    <div className="flex flex-wrap gap-4 mb-8 bg-gray-50 p-6 rounded-2xl border border-gray-100">
+                                        {Object.keys(summary).filter(k => k !== 'total').map(person => (
+                                            <div key={person} className="bg-white px-6 py-4 rounded-xl shadow-sm border border-gray-100 flex-1 min-w-[150px]">
+                                                <div className="text-sm text-gray-500 font-bold mb-1">{person} 應付</div>
+                                                <div className="text-2xl font-black text-brand-600">¥ {Math.round(summary[person]).toLocaleString()}</div>
+                                            </div>
+                                        ))}
+                                    </div>
+
+                                    {/* 明細清單 */}
+                                    <table className="w-full text-left">
+                                        <thead>
+                                            <tr>
+                                                <th className="pb-3 text-gray-400 font-bold border-b border-gray-100 w-1/2">商品名稱</th>
+                                                <th className="pb-3 text-gray-400 font-bold border-b border-gray-100 text-center">份數分配</th>
+                                                <th className="pb-3 text-gray-400 font-bold border-b border-gray-100 text-right">價格</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {items.map(item => (
+                                                <tr key={`exp-${item.id}`}>
+                                                    <td className="py-4 border-b border-gray-50">
+                                                        <div className="text-xl font-bold text-gray-800">{item.translatedName}</div>
+                                                        <div className="text-sm text-gray-400 mt-1 font-mono">{item.originalName}</div>
+                                                    </td>
+                                                    <td className="py-4 border-b border-gray-50 text-center">
+                                                        <div className="flex flex-wrap gap-1 justify-center">
+                                                            {Object.entries(item.allocations).filter(([_, count]) => count > 0).map(([buyer, count]) => (
+                                                                <span key={buyer} className="bg-gray-100 text-gray-600 px-2 py-1 rounded text-sm font-bold">
+                                                                    {buyer} <span className="text-brand-600">x{count}</span>
+                                                                </span>
+                                                            ))}
+                                                            {Object.values(item.allocations).every(c => c === 0) && (
+                                                                <span className="text-red-400 text-sm font-bold">未分配</span>
+                                                            )}
+                                                        </div>
+                                                    </td>
+                                                    <td className={`py-4 border-b border-gray-50 text-right text-xl font-bold ${item.price < 0 ? 'text-red-500' : 'text-gray-900'}`}>
+                                                        {item.price < 0 ? '- ' : ''}¥ {Math.abs(item.price).toLocaleString()}
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                    
+                                    <div className="text-center text-gray-400 mt-12 text-sm font-medium">
+                                        由 JpSplit AI分帳神器 自動產生
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {}
+                    {items.length > 0 && (
+                        <div className="fixed bottom-0 left-0 w-full bg-white border-t border-gray-200 p-4 pb-safe shadow-[0_-10px_20px_rgba(0,0,0,0.05)] z-20">
+                            <div className="max-w-lg mx-auto flex items-center gap-3">
+                                <div className="flex-none min-w-[80px]">
+                                    <div className="text-xs text-gray-500 font-bold">總金額</div>
+                                    <div className="text-xl font-black text-gray-900">¥ {Math.round(summary.total || 0).toLocaleString()}</div>
+                                </div>
+                                <div className="flex-1 flex gap-2">
+                                    <label className="flex-1 bg-gray-100 hover:bg-gray-200 text-gray-700 py-3 rounded-xl font-bold text-sm flex items-center justify-center gap-1 transition active:scale-95 cursor-pointer border border-gray-200">
+                                        <i className="ph-bold ph-camera"></i>
+                                        拍下一張
+                                        <input 
+                                            type="file" 
+                                            accept="image/*" 
+                                            capture="environment" 
+                                            className="hidden" 
+                                            onChange={handleImageUpload}
+                                        />
+                                    </label>
+                                    <button 
+                                        onClick={handleExportImage}
+                                        className="flex-[1.2] bg-brand-600 hover:bg-brand-700 text-white py-3 rounded-xl font-bold text-sm flex items-center justify-center gap-1 transition active:scale-95 shadow-md shadow-brand-500/20"
+                                    >
+                                        <i className="ph-bold ph-export"></i>
+                                        匯出圖片
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* 安全區填充 (iOS) */}
+                    <div className="h-[env(safe-area-inset-bottom)] bg-white w-full fixed bottom-0 z-10"></div>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
